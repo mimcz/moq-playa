@@ -120,6 +120,34 @@ describe.each([14, 16, 18] as const)('draft %i Joining FETCH priority', draft =>
   });
 });
 
+describe.each([14, 16, 18] as const)('draft %i Standalone FETCH priority', draft => {
+  const range = { startGroup: 2n, startObject: 0n, endGroup: 4n, endObject: 0n };
+
+  it.each([0n, 42n, 255n, undefined])('carries its own priority %s on the wire', priority => {
+    const session = clientSession(draft);
+    const { requestId, actions } = session.fetch(NS, NAME, {
+      ...range, ...(priority === undefined ? {} : { subscriberPriority: varint(priority) }),
+    });
+    const msg = (actions[0] as SendControlAction).message as Fetch;
+    const codec = createControlCodec(draft);
+    const decoded = codec.decode(codec.encode(msg), 0).message as Fetch;
+    expect(decoded.fetch.fetchType).toBe(0x1);
+    // d14 §9.16 has a mandatory byte; d16 §9.2.2.3 / d18 §10.2.7 default to 128 when absent.
+    expect(decoded.parameters.get(MessageParam.SUBSCRIBER_PRIORITY))
+      .toEqual(priority === undefined ? (draft === 14 ? [128n] : undefined) : [priority]);
+    expect(msg.parameters.get(MessageParam.SUBSCRIBER_PRIORITY))
+      .toEqual(priority === undefined ? undefined : [priority]);
+    expect(session.getFetch(requestId)?.currentPriority).toBe(priority ?? 128n);
+  });
+
+  it('rejects priority above 255 before it allocates a Request ID', () => {
+    const session = clientSession(draft);
+    expect(() => session.fetch(NS, NAME, { ...range, subscriberPriority: varint(256n) }))
+      .toThrow('SUBSCRIBER_PRIORITY must be 0-255');
+    expect(session.fetch(NS, NAME, range).requestId).toBe(0n);
+  });
+});
+
 describe('session.joiningFetch (outbound)', () => {
   let session: Session;
 
