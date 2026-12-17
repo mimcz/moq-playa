@@ -507,6 +507,11 @@ export interface RequestUpdateOptions extends AuthorizationOptions {
  * Options for creating a fetch.
  */
 export interface FetchOptions extends AuthorizationOptions {
+  /**
+   * d14 §9.16 / d16 §9.2.2.3 / d18 §10.2.7: 0-255, lower is higher priority.
+   * Omitted defaults to 128, as on a Joining Fetch.
+   */
+  subscriberPriority?: Varint;
   // Fetch Locations are vi64 (full uint64) on draft-18, so `bigint`. The
   // draft-14/16 FETCH encoder still range-checks them against the QUIC-varint
   // range on encode (a value above 2^62-1 throws there).
@@ -4000,6 +4005,12 @@ export class Session {
   ): RequestResult {
     this.assertEstablishedOrDraining('fetch');
     const parameters = authorizationParameters(options);
+    if (options.subscriberPriority !== undefined) {
+      if (options.subscriberPriority < 0n || options.subscriberPriority > 255n) {
+        throw new RangeError(`SUBSCRIBER_PRIORITY must be 0-255, got ${options.subscriberPriority}`);
+      }
+      parameters.set(MessageParam.SUBSCRIBER_PRIORITY, [options.subscriberPriority]);
+    }
 
     if (this._state === SessionState.DRAINING) {
       throw new SessionDrainingError(
@@ -4018,6 +4029,7 @@ export class Session {
       options.endObject,
       [...namespace, name].map(bytes => Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('')).join('/'),
     );
+    fetchSm.currentPriority = options.subscriberPriority ?? 128n;
     this.fetches.set(requestId as bigint, fetchSm);
 
     // Build StandaloneFetch with proper Location fields per §9.16.1

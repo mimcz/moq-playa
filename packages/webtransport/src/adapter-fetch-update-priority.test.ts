@@ -21,3 +21,19 @@ for (const draft of [16,18,22] as const) {
   } finally {await f.client.close();await f.server.close();}
  });
 }
+
+for (const draft of [14, 16, 18, 22, 23] as const) {
+  it(`draft ${draft} Standalone FETCH carries its SUBSCRIBER_PRIORITY to the publisher`, async () => {
+    const f = await connectedPair(draft);
+    const priorities: bigint[] = [];
+    f.server.onFetch = id => { priorities.push(f.server.session.getIncomingFetch(id)!.currentPriority); };
+    try {
+      await f.client.fetch(ns('probe'), nm('v'), { startGroup: 3n, startObject: 0n, endGroup: 3n, endObject: 5n, subscriberPriority: varint(9n) });
+      await f.client.fetch(ns('probe'), nm('v'), { startGroup: 3n, startObject: 0n, endGroup: 3n, endObject: 5n });
+      await flush(128);
+      expect(priorities).toEqual([9n, 128n]);
+      await expect(f.client.fetch(ns('probe'), nm('v'), { startGroup: 3n, startObject: 0n, subscriberPriority: varint(256n) }))
+        .rejects.toThrow('SUBSCRIBER_PRIORITY must be 0-255');
+    } finally { await f.client.close(); await f.server.close(); }
+  });
+}

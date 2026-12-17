@@ -8,6 +8,8 @@ import { describe, expect, it } from 'vitest';
 import { Session, SessionError } from './session.js';
 import { EndpointRole, SessionState, type SessionOutboundAction } from './types.js';
 import { varint } from '../primitives/varint.js';
+import { createControlCodec } from '../control/codec.js';
+import { MessageParam } from '../control/parameters.js';
 import type { ControlMessage, Fetch, FetchOk, Parameters, RequestOk, StandaloneFetch } from '../control/messages.js';
 
 const enc = (s: string) => new TextEncoder().encode(s);
@@ -93,6 +95,16 @@ describe('draft-23 FETCH response (§3.2, §9.3)', () => {
     inboundFetch(session, 0n);
     const [ok] = sent(session.acceptFetch(0n, { endLocation: { group: 5n, object: 3n }, endOfTrack: 1 }));
     expect(ok).toMatchObject({ type: 'FETCH_OK', endOfTrack: 1, endLocation: { group: 5n, object: 3n } });
+  });
+
+  it.each([22, 23] as const)('carries a Standalone FETCH SUBSCRIBER_PRIORITY on draft %i', draft => {
+    const session = established(draft);
+    const { actions } = session.fetch(namespace, name, {
+      startGroup: varint(2n), startObject: varint(0n), endGroup: varint(4n), subscriberPriority: varint(3n),
+    });
+    const codec = createControlCodec(draft);
+    const decoded = codec.decode(codec.encode(sent(actions)[0]!), 0).message as Fetch;
+    expect(decoded.parameters.get(MessageParam.SUBSCRIBER_PRIORITY)).toEqual([3n]);
   });
 
   it('reads a REQUEST_OK answering our FETCH as its FETCH_OK', () => {
