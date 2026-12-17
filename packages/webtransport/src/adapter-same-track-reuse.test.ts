@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { encodeObjectDatagram, encodeObjectDatagram18, createControlCodec, encodeSubgroupHeader18, encodeSubgroupObject18, MessageParam, varint } from '@openmoq/transport';
+import { encodeObjectDatagram, encodeObjectDatagram18, createControlCodec, encodeSubgroupHeader, encodeSubgroupObject, encodeSubgroupHeader18, encodeSubgroupObject18, MessageParam, varint } from '@openmoq/transport';
 import type { SubscribeOptions, ControlMessage } from '@openmoq/transport';
 import { MoqtConnection } from './adapter.js';
 import { createLoopback } from './testkit/loopback.js';
@@ -189,7 +189,7 @@ describe('same full track alias reuse after cancellation', () => {
     } finally { writer.releaseLock(); await h.close(); }
   });
 
-  it.each([18, 22, 23] as const)('does not replay guarded pre-OK stream data into the successor on draft %i', async draft => {
+  it.each([18, 22, 23] as const)('fences guarded pre-OK stream data to the successor range on draft %i', async draft => {
     const h = await fixture(draft), delivered = vi.fn();
     h.client.onObject = (_stream, object) => delivered(object);
     try {
@@ -203,8 +203,8 @@ describe('same full track alias reuse after cancellation', () => {
         const body = encodeSubgroupObject18({ objectId: 0n, payload: Uint8Array.of(1), extensions: undefined, status: undefined }, false, 0n, true);
         const bytes = new Uint8Array(header.length + body.length); bytes.set(header); bytes.set(body, header.length);
         await writer.write(bytes); await flush(100);
-        // The guard rejects the coalesced header/body before the object can be parked.
-        expect((h.client as unknown as { pendingAliasEvents: Map<bigint, unknown> }).pendingAliasEvents.has(77n)).toBe(false);
+        // Parked for the pending same-track successor; its fence drops it on replay.
+        expect((h.client as unknown as { pendingAliasEvents: Map<bigint, unknown> }).pendingAliasEvents.has(77n)).toBe(true);
         expect(delivered).not.toHaveBeenCalled();
       } finally { writer.releaseLock(); }
       await h.server.acceptSubscribe(next, 77n); await flush(100);
@@ -250,4 +250,149 @@ describe('same full track alias reuse after cancellation', () => {
     } finally { offDiscard(); off(); await h.close(); }
   });
 
+});
+
+// Draft 16 §9.10 forbids one Track Alias for two DIFFERENT tracks at a time;
+// it does not forbid a publisher from giving a new subscription to the SAME
+// track the alias of an ended one (moqx does). The old generation's late
+// objects are then objects of the same track, so the guard only has to fence
+// them to the successor's own range instead of refusing the successor.
+describe('same full track alias reuse under a terminal guard', () => {
+  /** Open one subgroup stream on alias 77 with one object, from the publisher side. */
+  const rawSubgroup = async (h: Awaited<ReturnType<typeof fixture>>, draft: 14 | 16 | 18, groupId: bigint, objectId = 0n) => {
+    const writer = (await h.transport.createUnidirectionalStream()).getWriter();
+    try {
+      const object = { objectId: varint(objectId), payload: Uint8Array.of(Number(groupId)), extensions: undefined, status: undefined };
+      await writer.write(draft >= 18
+        ? encodeSubgroupHeader18({ typeByte: 0x50, trackAlias: 77n, groupId, subgroupId: 0n,
+          publisherPriority: 128, hasExtensions: false, isEndOfGroup: false, isFirstObjectInSubgroup: true })
+        : encodeSubgroupHeader({ typeByte: 0x10, trackAlias: 77n, groupId, subgroupId: 0n,
+          publisherPriority: 128, hasExtensions: false, isEndOfGroup: false }));
+      await writer.write(draft >= 18 ? encodeSubgroupObject18(object, false, 0n, true) : encodeSubgroupObject(object, false, varint(0n), true));
+      await writer.close(); await flush(100);
+    } finally { writer.releaseLock(); }
+  };
+  type Guards = { terminatedAliases: Map<bigint, { strict: boolean; remaining: bigint | null; trackKey: string | null }> };
+  type Api = 'raw' | 'generic';
+
+  /** Subscribe to live/video through either API; resolves once SUBSCRIBE_OK was processed. */
+  async function subscribeVideo(h: Awaited<ReturnType<typeof fixture>>, api: Api, name = 'video',
+    options: { terminalDelivery?: 'discard'; filter?: SubscribeOptions['subscriptionFilter'] } = {}) {
+    const objects = vi.fn();
+    if (api === 'raw') {
+      const sub = await h.client.subscribeTrack([enc('live')], enc(name), {
+        ...(options.terminalDelivery ? { terminalDelivery: options.terminalDelivery } : {}),
+        ...(options.filter ? { filter: options.filter } : {}), onObject: objects });
+      return { requestId: sub.requestId, objects, unsubscribe: () => sub.unsubscribe() };
+    }
+    h.client.onObject = (_stream, object) => objects(object);
+    const requestId = await h.subscribe(['live'], name, {
+      terminalDelivery: options.terminalDelivery, subscriptionFilter: options.filter } as SubscribeOptions);
+    return { requestId, objects, unsubscribe: () => h.client.unsubscribe(requestId) };
+  }
+
+  /**
+   * Subscribe to live/video and deliver one stream on alias 77. Then the
+   * subscription ends with a PUBLISH_DONE that announces two streams, so one
+   * old stream is still outstanding. With `unsubscribeFirst`, the subscriber
+   * sent UNSUBSCRIBE before that PUBLISH_DONE arrived, as a player that
+   * switches away from the track does.
+   */
+  async function endWithOutstandingStream(draft: 14 | 16 | 18, api: Api, unsubscribeFirst: boolean) {
+    const h = await fixture(draft);
+    let serverId = -1n; h.server.onSubscribe = id => { serverId = id; void h.server.acceptSubscribe(id, 77n); };
+    const before = h.publisherTransport.bidiOut.length;
+    // An immediate discard instead of a terminal drain arms the PUBLISH_DONE guard.
+    const first = await subscribeVideo(h, api, 'video', { terminalDelivery: 'discard' });
+    const delivered = await h.server.openSubgroup(77n, 10n, 0n, { publisherPriority: 128 });
+    await h.server.sendObject(delivered, 0n, Uint8Array.of(1)); await h.server.closeSubgroup(delivered); await flush(100);
+    expect(first.objects).toHaveBeenCalledOnce();
+    // The publisher announces a second stream that is still in flight. Its own
+    // state ends as after a PUBLISH_DONE; the subscriber gets the message below.
+    if (!unsubscribeFirst) h.server.session.publishDone(serverId, varint(0n), 'done');
+    else { await first.unsubscribe(); await flush(100); }
+    h.publisherTransport.bidiOut[draft >= 18 ? before : 0]!.in.injectRead(createControlCodec(draft).encode({
+      type: 'PUBLISH_DONE', requestId: first.requestId, statusCode: varint(0n), streamCount: varint(2n), errorReason: 'done',
+    } as ControlMessage));
+    await flush(100);
+    expect((h.client as unknown as Guards).terminatedAliases.has(77n)).toBe(true);
+    h.server.onSubscribe = id => { void h.server.acceptSubscribe(id, 77n); };
+    return h;
+  }
+
+  for (const api of ['raw', 'generic'] as const) {
+    for (const unsubscribeFirst of [false, true]) {
+      const when = `${api}, PUBLISH_DONE ${unsubscribeFirst ? 'after an UNSUBSCRIBE' : 'while subscribed'}`;
+      it.each([14, 16, 18] as const)(`accepts the same track while an old stream is outstanding (${when}) on draft %i`, async draft => {
+        const h = await endWithOutstandingStream(draft, api, unsubscribeFirst);
+        try {
+          const next = await subscribeVideo(h, api, 'video', { filter: { type: 'AbsoluteStart', startGroup: 20n, startObject: 0n } });
+          expect(h.errors).not.toHaveBeenCalled();
+          expect(h.client.session.getSubscription(next.requestId)?.trackAlias).toBe(77n);
+          // A late old stream is fenced to the successor's range; the successor's own objects arrive.
+          await rawSubgroup(h, draft, 11n);
+          await rawSubgroup(h, draft, 20n);
+          expect(next.objects).toHaveBeenCalledOnce(); expect(next.objects.mock.calls[0]![0].groupId).toBe(20n);
+          expect(h.client.session.state).toBe('established');
+        } finally { await h.close(); }
+      });
+
+      it.each([14, 16, 18] as const)(`still refuses a different track while an old stream is outstanding (${when}) on draft %i`, async draft => {
+        const h = await endWithOutstandingStream(draft, api, unsubscribeFirst);
+        try {
+          const next = await subscribeVideo(h, api, 'audio').catch((error: unknown) => {
+            expect(String(error)).toMatch(/reuse refused/); return undefined;
+          });
+          if (api === 'raw') expect(next).toBeUndefined();
+          expect(h.errors).toHaveBeenCalledOnce();
+          await rawSubgroup(h, draft, 20n);
+          if (next) expect(next.objects).not.toHaveBeenCalled();
+          expect(h.client.session.state).toBe('established');
+        } finally { await h.close(); }
+      });
+    }
+  }
+
+  for (const api of ['raw', 'generic'] as const) {
+    it.each([14, 16, 18] as const)(`delivers a same-track successor stream that precedes its SUBSCRIBE_OK (${api}) on draft %i`, async draft => {
+      const h = await fixture(draft), next = vi.fn();
+      try {
+        const first = await subscribeVideo(h, api);
+        await first.unsubscribe(); await flush(100);
+        let pending = -1n; h.server.onSubscribe = id => { pending = id; };
+        const filter = { type: 'AbsoluteStart', startGroup: 20n, startObject: 0n } as const;
+        let successor: Promise<unknown>;
+        if (api === 'raw') successor = h.client.subscribeTrack([enc('live')], enc('video'), { filter, onObject: next });
+        else {
+          h.client.onObject = (_stream, object) => next(object);
+          successor = h.client.subscribe([enc('live')], enc('video'), { subscriptionFilter: filter });
+        }
+        await flush(100);
+        // §10.4.2: data streams and the control response are not ordered. The
+        // group-9 stream may be a late one of the old subscription: fenced.
+        await rawSubgroup(h, draft, 9n);
+        await rawSubgroup(h, draft, 20n);
+        expect(next).not.toHaveBeenCalled();
+        await h.server.acceptSubscribe(pending, 77n);
+        await successor; await flush(100); await new Promise(resolve => setTimeout(resolve, 0));
+        expect(next).toHaveBeenCalledOnce(); expect(next.mock.calls[0]![0].groupId).toBe(20n);
+        expect(h.errors).not.toHaveBeenCalled();
+      } finally { await h.close(); }
+    });
+  }
+
+  it.each([14, 16, 18] as const)('still discards an early stream while only a different track is pending on draft %i', async draft => {
+    const h = await fixture(draft), next = vi.fn();
+    try {
+      const first = await h.client.subscribeTrack([enc('live')], enc('video'), { onObject: vi.fn() });
+      await first.unsubscribe(); await flush(100);
+      h.server.onSubscribe = () => {};
+      void h.client.subscribeTrack([enc('live')], enc('audio'), { onObject: next }).catch(() => undefined);
+      await flush(100);
+      await rawSubgroup(h, draft, 20n);
+      const internals = h.client as unknown as { pendingAliasEvents: Map<bigint, unknown> };
+      expect(internals.pendingAliasEvents.has(77n)).toBe(false);
+      expect(next).not.toHaveBeenCalled();
+    } finally { await h.close(); }
+  });
 });

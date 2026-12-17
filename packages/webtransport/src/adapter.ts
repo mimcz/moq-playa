@@ -2883,11 +2883,7 @@ export class MoqtConnection {
     }
     // (3) Accepted — bind routing, resolve, surface, and run replenish actions.
     const stampedOk = { ...message, requestId } as ControlMessage;
-    // The old generation's complete guard (if any) is safe to clear now.
-    if (this.terminatedAliases.get(alias)?.strict === false) {
-      this.markRebound(alias, this.session.getSubscription(requestId)!);
-    }
-    this.clearTerminatedAlias(alias, true);
+    this.rebindGuardedAlias(alias, this.session.getSubscription(requestId)!);
     const suppress = this.handleRawSubControlMessage(stampedOk);
     if (!suppress) {
       this.pendingGenericSubscriptions.delete(requestId);
@@ -2932,9 +2928,12 @@ export class MoqtConnection {
   /**
    * Whether Track Alias `alias` is safe to (re)bind to a new subscription.
    * Unsafe while a prior terminal guard is still live and could route a late old
-   * stream to the new track (§11.1): an incomplete or unknown-count STRICT
-   * tombstone, or an ordinary guard without matching full-track identity. Safe when there
-   * is no guard, a complete strict guard, or a proven ordinary same-track retry.
+   * stream to a different track (§11.1): an incomplete or unknown-count STRICT
+   * tombstone, or an ordinary guard, without matching full-track identity. Safe
+   * when there is no guard, a complete strict guard, or a proven same-track
+   * successor: draft-16 §9.10 forbids one alias only for two DIFFERENT tracks,
+   * and late objects of the same track are fenced to the successor's range
+   * ({@link rebindGuardedAlias}).
    */
   private aliasReuseSafe(alias: bigint, requestId?: bigint): boolean {
     if (this.drainingAliases.has(alias)) return false; // drain window in progress
@@ -2944,10 +2943,43 @@ export class MoqtConnection {
     }
     const t = this.terminatedAliases.get(alias);
     if (!t) return true;
-    if (t.strict) return t.remaining === 0n;
     const successor = requestId === undefined ? undefined
       : this.session.getSubscription(requestId) ?? this.session.getIncomingSubscription(requestId);
-    return t.trackKey !== null && successor?.trackKey === t.trackKey;
+    const sameTrack = t.trackKey !== null && successor?.trackKey === t.trackKey;
+    return sameTrack || (t.strict && t.remaining === 0n);
+  }
+
+  /**
+   * Bind a guarded alias to its accepted successor and clear the old
+   * generation's guard. A successor that follows a live generation of its own
+   * track (any ordinary guard, or a strict guard of the same track) is fenced
+   * to its own range and Forward State, because late objects of that
+   * generation can still arrive on the alias. A complete strict guard of
+   * another track needs no fence.
+   */
+  private rebindGuardedAlias(alias: bigint, successor: SubscriptionStateMachine): void {
+    const guard = this.terminatedAliases.get(alias);
+    if (guard && (!guard.strict || (guard.trackKey !== null && guard.trackKey === successor.trackKey))) {
+      this.markRebound(alias, successor);
+    }
+    this.clearTerminatedAlias(alias, true);
+  }
+
+  /**
+   * Whether a SUBSCRIBE for the track of `alias`'s guard still awaits its
+   * response. The publisher may give it the guarded alias (draft-16 §9.10), and
+   * its streams may arrive before the SUBSCRIBE_OK (§10.4.2): they are parked
+   * for it like those of an unknown alias, not discarded as late. A late stream
+   * of the old generation looks the same, but carries the same track, and the
+   * successor's fence filters it on replay ({@link drainPendingAliasReplay}).
+   */
+  private awaitsSameTrackSubscription(alias: bigint): boolean {
+    const trackKey = this.terminatedAliases.get(alias)?.trackKey;
+    if (trackKey === undefined || trackKey === null) return false;
+    for (const requestId of this.pendingSubscriptionGenerations.keys()) {
+      if (this.session.getSubscription(requestId)?.trackKey === trackKey) return true;
+    }
+    return false;
   }
 
   /** A refused, proven different track can already have put data on the alias. */
@@ -3843,7 +3875,9 @@ export class MoqtConnection {
     //
     // Ahead of the Session fallback below: a live tombstone is authoritative,
     // and a legitimately reused alias has already cleared it before binding.
+    // A same-track SUBSCRIBE that awaits its response may own the object.
     if (this.terminatedAliases.has(alias)) {
+      if (this.awaitsSameTrackSubscription(alias) && this.bufferPendingAlias(alias, obj, undefined, streamId, atMs)) return true;
       this.objectReceiptObservers?.discard(obj, 'late');
       return true;
     }
@@ -3949,14 +3983,16 @@ export class MoqtConnection {
    *  - no subscribeTrack() is currently pending at all (nothing could ever
    *    claim this alias, buffering it would just leak);
    *  - a terminal tombstone (`terminatedAliases`) is currently live for this
-   *    alias. Objects reaching {@link routeToTrackSubscription} are already
-   *    claimed and dropped by the tombstone before this helper is consulted;
-   *    this arm covers the other callers. §11.1 explicitly permits late
-   *    objects after a subscription tears down, so such an object is a known
-   *    straggler from THAT subscription, not fresh data for whichever one
-   *    eventually reuses the alias next. The tombstone is only ever armed for
-   *    an alias that was previously bound (see every armTerminatedAlias call
-   *    site), so this can never false-positive on a genuinely new alias;
+   *    alias, and no SUBSCRIBE for the tombstone's own track awaits its
+   *    response ({@link awaitsSameTrackSubscription}). §11.1 explicitly
+   *    permits late objects after a subscription tears down, so such an
+   *    object is a known straggler from THAT subscription, not fresh data for
+   *    whichever one eventually reuses the alias next. The tombstone is only
+   *    ever armed for an alias that was previously bound (see every
+   *    armTerminatedAlias call site), so this can never false-positive on a
+   *    genuinely new alias. A pending same-track SUBSCRIBE, raw or generic,
+   *    may be given the alias (draft-16 §9.10): its early objects are parked,
+   *    and the successor's fence filters a same-track straggler on replay;
    *  - any global or per-alias limit (distinct aliases, total bytes,
    *    per-alias event count) would be exceeded — fails closed rather than
    *    growing unbounded on peer-controlled data.
@@ -3979,8 +4015,11 @@ export class MoqtConnection {
         : { kind: 'close', header: closeHeader!, ownerGeneration: 0n };
       return this.appendPendingAliasReplay(replay, event);
     }
-    if (!this.hasPendingRawSubscription()) return false;
-    if (this.terminatedAliases.has(alias)) return false;
+    // A guarded alias is parked only for a pending SUBSCRIBE of its own track,
+    // raw or generic; the successor's fence filters it on replay.
+    if (this.terminatedAliases.has(alias)) {
+      if (!this.awaitsSameTrackSubscription(alias)) return false;
+    } else if (!this.hasPendingRawSubscription()) return false;
     if (this.publishAliasMaps.has(alias)) return false;
     if (this.session.getTrackByAlias(alias) !== undefined) return false;
 
@@ -8672,11 +8711,7 @@ export class MoqtConnection {
       await this.writeInboundRequestResponse(requestId, actions, /* finalize */ true);
       return;
     }
-    // The old generation's complete guard (if any) is safe to clear now.
-    if (this.terminatedAliases.get(pubAlias)?.strict === false) {
-      this.markRebound(pubAlias, this.session.getIncomingSubscription(requestId)!);
-    }
-    this.clearTerminatedAlias(pubAlias, true);
+    this.rebindGuardedAlias(pubAlias, this.session.getIncomingSubscription(requestId)!);
     const incoming = Object.assign(this.publicationLifetime(requestId, initialProperties), {
       requestId,
       trackNamespace: pub.trackNamespace,
@@ -9039,7 +9074,8 @@ export class MoqtConnection {
       }
     }
     const tombstone = this.terminatedAliases.get(alias);
-    if (tombstone) {
+    // A stream for a same-track SUBSCRIBE that awaits its response is not late.
+    if (tombstone && !this.awaitsSameTrackSubscription(alias)) {
       if (tombstone.remaining !== null) {
         tombstone.remaining -= 1n;
         if (tombstone.remaining <= 0n) this.clearTerminatedAlias(alias);
